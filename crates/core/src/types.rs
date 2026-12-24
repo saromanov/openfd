@@ -76,8 +76,13 @@ pub struct FdEntry {
     pub anon_subtype: Option<String>,
     /// File path ends with ` (deleted)`: the file is unlinked but still open.
     pub deleted: bool,
-    /// File size in bytes. For deleted files this is reclaimable disk space.
+    /// Apparent file size in bytes. Sparse files occupy less than this; see
+    /// [`FdEntry::reclaimable`] for the space a deleted file really holds.
     pub size: Option<u64>,
+    /// Disk space freed once every reference to a deleted file is closed:
+    /// allocated blocks, or 0 while another hard link keeps the file alive.
+    /// Per file, not per fd: deduplicate by `(dev, inode)` before summing.
+    pub reclaimable: Option<u64>,
     /// File offset from `/proc/<pid>/fdinfo/<n>`.
     pub pos: Option<u64>,
     /// Open flags (octal as reported by the kernel) from fdinfo.
@@ -200,6 +205,9 @@ pub struct ScanOptions {
     /// Stat the target of every entry for size/inode/mode.
     /// When false, only deleted entries are stat-ed (needed for `--deleted`).
     pub stat_all: bool,
+    /// Never `stat` an fd: kind stays `Unknown` for real paths and
+    /// size/mode/dev stay empty. `stat` blocks on a dead network filesystem.
+    pub(crate) skip_stat: bool,
     /// Join socket details (TCP/UDP/unix addresses, states) from netlink
     /// SOCK_DIAG. Costs one bulk netlink dump per scan.
     pub resolve_sockets: bool,
@@ -228,6 +236,7 @@ impl std::fmt::Debug for ScanOptions {
         f.debug_struct("ScanOptions")
             .field("numeric", &self.numeric)
             .field("stat_all", &self.stat_all)
+            .field("skip_stat", &self.skip_stat)
             .field("resolve_sockets", &self.resolve_sockets)
             .field("read_fdinfo", &self.read_fdinfo)
             .field("sock_scope", &self.sock_scope)
@@ -243,6 +252,7 @@ impl Default for ScanOptions {
         Self {
             numeric: false,
             stat_all: false,
+            skip_stat: false,
             resolve_sockets: true,
             read_fdinfo: true,
             sock_scope: SockScope::all(),
@@ -265,6 +275,12 @@ impl ScanOptions {
 
     pub fn stat_all(mut self) -> Self {
         self.stat_all = true;
+        self
+    }
+
+    /// Never `stat` an fd (wins over [`ScanOptions::stat_all`]).
+    pub fn no_stat(mut self) -> Self {
+        self.skip_stat = true;
         self
     }
 
@@ -506,6 +522,7 @@ mod tests {
             anon_subtype: None,
             deleted: false,
             size: None,
+            reclaimable: None,
             pos: None,
             flags: None,
             inode: None,

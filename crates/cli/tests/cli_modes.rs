@@ -45,6 +45,30 @@ fn tree_rejects_machine_formats() {
 }
 
 #[test]
+fn summary_rejects_the_other_formats() {
+    for flag in ["-t", "-j", "--csv"] {
+        let out = openfd(&["-s", flag]);
+        assert_eq!(out.status.code(), Some(2), "-s {flag}");
+        assert!(stdout(&out).is_empty(), "{}", stdout(&out));
+    }
+}
+
+#[test]
+fn wait_blocks_while_a_port_is_held() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let spec = format!("tcp:{}", listener.local_addr().unwrap().port());
+    let mut wait = Command::new(env!("CARGO_BIN_EXE_openfd"))
+        .args(["--wait", "--interval", "0.05", "-i", &spec])
+        .spawn()
+        .expect("run openfd --wait");
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let early = wait.try_wait().unwrap();
+    drop(listener);
+    assert!(early.is_none(), "the port was still open: {early:?}");
+    assert!(wait.wait().unwrap().success());
+}
+
+#[test]
 fn invalid_filter_specs_are_rejected() {
     let out = openfd(&["-p", "oops"]);
     assert_eq!(out.status.code(), Some(2));
@@ -178,13 +202,17 @@ fn deleted_files_are_summarised_on_stderr() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("openfd-deleted.bin");
     let file = std::fs::File::create(&path).unwrap();
+    // Two fds of one sparse file: one file, next to no disk space.
+    file.set_len(1 << 30).unwrap();
+    let _dup = file.try_clone().unwrap();
     std::fs::remove_file(&path).unwrap();
 
     // Our own test process still holds the unlinked file open.
     let out = openfd(&["-d", "--path", "openfd-deleted.bin"]);
     assert_ok(&out);
     assert!(
-        stderr(&out).contains("reclaimable bytes"),
+        stderr(&out).contains("openfd: 1 deleted file(s) hold")
+            && !stderr(&out).contains("1073741824"),
         "stderr: {}",
         stderr(&out)
     );

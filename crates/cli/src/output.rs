@@ -9,6 +9,7 @@ use serde::Serialize;
 use openfd_core::{AddrFamily, FdEntry, ProcessInfo, SockAddr, SockInfo, SockProto};
 
 use crate::color::Colors;
+use crate::sanitize::printable;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Format {
@@ -114,17 +115,22 @@ fn display_kind(entry: &FdEntry, colors: &Colors) -> String {
 /// TARGET column: socket endpoints for resolved sockets, path otherwise.
 /// Deleted files are shown in red (human output only).
 fn display_target(entry: &FdEntry, colors: &Colors) -> String {
-    let text = if let Some(sock) = &entry.sock {
+    let raw = raw_target(entry);
+    let text = printable(&raw);
+    if entry.deleted {
+        colors.deleted(&text)
+    } else {
+        text.into_owned()
+    }
+}
+
+fn raw_target(entry: &FdEntry) -> String {
+    if let Some(sock) = &entry.sock {
         sock_target_string(sock)
     } else if entry.deleted {
         format!("{} (deleted)", entry.target)
     } else {
         entry.target.clone()
-    };
-    if entry.deleted {
-        colors.deleted(&text)
-    } else {
-        text
     }
 }
 
@@ -158,8 +164,33 @@ struct SummaryLine {
     comm: String,
     user: String,
     count: u64,
-    deleted_files: u64,
-    deleted_bytes: u64,
+    deleted: DeletedFiles,
+}
+
+/// Deleted files seen so far. Several fds of one file (dup, fork, shared
+/// between processes) hold its space only once.
+#[derive(Debug, Default)]
+struct DeletedFiles {
+    seen: std::collections::HashSet<(u64, u64)>,
+    count: u64,
+    bytes: u64,
+}
+
+impl DeletedFiles {
+    fn add(&mut self, entry: &FdEntry) {
+        if !entry.deleted {
+            return;
+        }
+        // Without an identity (the process exited before the stat) there is
+        // nothing to compare: count the entry on its own.
+        if let (Some(dev), Some(inode)) = (entry.dev, entry.inode)
+            && !self.seen.insert((dev, inode))
+        {
+            return;
+        }
+        self.count += 1;
+        self.bytes += entry.reclaimable.unwrap_or(0);
+    }
 }
 
 /// One process in `--tree` mode: metadata plus its buffered fd rows.
@@ -194,8 +225,24 @@ struct PrinterState {
     kind_totals: BTreeMap<&'static str, u64>,
     /// fd count per regular-file target, top-N at the end (summary mode only)
     file_targets: std::collections::HashMap<String, u64>,
-    /// (count, bytes) of deleted files, aggregated across the scan
-    deleted_total: (u64, u64),
+    /// Deleted files across the whole scan
+    deleted_total: DeletedFiles,
+    /// Last flush of `line_out`: rows must not sit in the buffer while a
+    /// slow scan is still running.
+    flushed: Option<std::time::Instant>,
+}
+
+impl PrinterState {
+    /// Flush the first row at once and later ones at least every 100 ms.
+    fn flush_if_due(&mut self) {
+        let due = self
+            .flushed
+            .is_none_or(|at| at.elapsed() >= std::time::Duration::from_millis(100));
+        if due && let Some(out) = self.line_out.as_mut() {
+            let _ = out.flush();
+            self.flushed = Some(std::time::Instant::now());
+        }
+    }
 }
 
 impl Printer {
@@ -235,7 +282,8 @@ impl Printer {
                 tree: BTreeMap::new(),
                 kind_totals: BTreeMap::new(),
                 file_targets: std::collections::HashMap::new(),
-                deleted_total: (0, 0),
+                deleted_total: DeletedFiles::default(),
+                flushed: None,
             }),
         }
     }
@@ -262,13 +310,14 @@ impl Printer {
                 if let (Some(line), Some(out)) = (line, st.line_out.as_mut()) {
                     let _ = writeln!(out, "{line}");
                 }
+                st.flush_if_due();
                 self.aggregate(&mut st, info, entry);
             }
             Format::Csv => {
                 let plain = Colors::new(false);
                 let user = user_of(info);
                 let kind = display_kind(entry, &plain);
-                let target = display_target(entry, &plain);
+                let target = raw_target(entry);
                 let pid_s = info.pid.to_string();
                 let fd_s = entry.fd.to_string();
                 let size_s = entry.size.map(|s| s.to_string()).unwrap_or_default();
@@ -302,7 +351,7 @@ impl Printer {
                             st.tree.insert(
                                 info.pid,
                                 TreeProc {
-                                    comm: info.comm.clone(),
+                                    comm: printable(&info.comm).into_owned(),
                                     user: user_of(info),
                                     ppid: info.ppid,
                                     rows: vec![entry.clone()],
@@ -323,13 +372,13 @@ impl Printer {
                         .size
                         .map(|s| s.to_string())
                         .unwrap_or_else(|| "-".to_string());
+                    let comm = printable(&info.comm);
                     let mut st = self.state.lock().unwrap();
                     if let Some(out) = st.line_out.as_mut() {
                         if sizes {
                             let _ = writeln!(
                                 out,
                                 "{comm:<19} {pid:>7} {user:<12} {fd:>6} {kind:<10} {size:>10}  {target}",
-                                comm = info.comm,
                                 pid = info.pid,
                                 user = user_of(info),
                                 fd = entry.fd,
@@ -338,13 +387,13 @@ impl Printer {
                             let _ = writeln!(
                                 out,
                                 "{comm:<19} {pid:>7} {user:<12} {fd:>6} {kind:<10} {target}",
-                                comm = info.comm,
                                 pid = info.pid,
                                 user = user_of(info),
                                 fd = entry.fd,
                             );
                         }
                     }
+                    st.flush_if_due();
                     self.aggregate(&mut st, info, entry);
                 }
             }
@@ -362,29 +411,19 @@ impl Printer {
 
         if let Some(s) = st.summary.get_mut(&info.pid) {
             s.count += 1;
-            if entry.deleted {
-                s.deleted_files += 1;
-                s.deleted_bytes += entry.size.unwrap_or(0);
-            }
+            s.deleted.add(entry);
         } else {
-            let s = SummaryLine {
-                comm: info.comm.clone(),
+            let mut s = SummaryLine {
+                comm: printable(&info.comm).into_owned(),
                 user: user_of(info),
                 count: 1,
-                deleted_files: u64::from(entry.deleted),
-                deleted_bytes: if entry.deleted {
-                    entry.size.unwrap_or(0)
-                } else {
-                    0
-                },
+                deleted: DeletedFiles::default(),
             };
+            s.deleted.add(entry);
             st.summary.insert(info.pid, s);
         }
 
-        if entry.deleted {
-            st.deleted_total.0 += 1;
-            st.deleted_total.1 += entry.size.unwrap_or(0);
-        }
+        st.deleted_total.add(entry);
     }
 
     pub fn finish(&self) {
@@ -414,9 +453,9 @@ impl Printer {
                     }
                 }
                 Format::Table => {
-                    if st.deleted_total.0 > 0 {
+                    if st.deleted_total.count > 0 {
                         let mut out = io::stderr().lock();
-                        let (count, bytes) = st.deleted_total;
+                        let DeletedFiles { count, bytes, .. } = &st.deleted_total;
                         let _ = writeln!(
                             out,
                             "openfd: {count} deleted file(s) hold {bytes} reclaimable bytes"
@@ -446,8 +485,8 @@ impl Printer {
                 user = s.user,
                 comm = s.comm,
                 count = s.count,
-                df = s.deleted_files,
-                db = s.deleted_bytes,
+                df = s.deleted.count,
+                db = s.deleted.bytes,
             );
         }
 
@@ -470,7 +509,7 @@ impl Printer {
         if !files.is_empty() {
             let parts = files
                 .iter()
-                .map(|(path, n)| format!("{n}x {path}"))
+                .map(|(path, n)| format!("{n}x {}", printable(path)))
                 .collect::<Vec<_>>()
                 .join(", ");
             let _ = writeln!(out, "TOP FILES: {parts}");
@@ -611,6 +650,7 @@ mod tests {
             anon_subtype: None,
             deleted: false,
             size: None,
+            reclaimable: None,
             pos: None,
             flags: None,
             inode: None,
@@ -870,6 +910,33 @@ mod tests {
     }
 
     #[test]
+    fn control_characters_cannot_forge_table_rows() {
+        let evil = "/tmp/a\x1b[2J\nroot 1";
+        let mut i = info(7, Some("eve"));
+        i.comm = "x\ny".to_string();
+        for tree in [false, true] {
+            let (p, buf) = printer(Format::Table, false, tree, false, false);
+            p.write_row(&i, &entry(3, FdKind::File, evil));
+            p.finish();
+            let text = buf.text();
+            assert!(!text.contains('\x1b'), "{text:?}");
+            assert_eq!(text.lines().count(), 1 + usize::from(tree), "{text:?}");
+        }
+        // CSV is data: quoted, but byte-exact.
+        let (p, buf) = printer(Format::Csv, false, false, false, false);
+        p.write_row(&i, &entry(3, FdKind::File, evil));
+        p.finish();
+        assert!(buf.text().contains(evil), "{:?}", buf.text());
+    }
+
+    #[test]
+    fn first_row_is_flushed_before_the_scan_ends() {
+        let (p, buf) = printer(Format::Table, false, false, false, false);
+        p.write_row(&info(7, None), &entry(3, FdKind::File, "/tmp/first"));
+        assert!(buf.text().contains("/tmp/first"), "no finish() yet");
+    }
+
+    #[test]
     fn terse_prints_each_pid_once() {
         let (p, buf) = printer(Format::Terse, false, false, false, false);
         let a = info(11, Some("a"));
@@ -891,8 +958,19 @@ mod tests {
 
         let mut deleted = entry(3, FdKind::File, "/tmp/old");
         deleted.deleted = true;
-        deleted.size = Some(100);
+        deleted.size = Some(5000);
+        deleted.reclaimable = Some(100);
+        (deleted.dev, deleted.inode) = (Some(1), Some(2));
         p.write_row(&i, &deleted);
+        // A dup of the same fd and a fork sharing it hold no extra space.
+        deleted.fd = 7;
+        p.write_row(&i, &deleted);
+        p.write_row(&info(6, Some("dave")), &deleted);
+        {
+            // Scoped: finish() below takes the same lock.
+            let total = &p.state.lock().unwrap().deleted_total;
+            assert_eq!((total.count, total.bytes), (1, 100));
+        }
         p.write_row(&i, &entry(4, FdKind::File, "/tmp/shared"));
         p.write_row(&i, &entry(5, FdKind::File, "/tmp/shared"));
         p.write_row(&i, &entry(6, FdKind::Pipe, "pipe:[1]"));
@@ -902,7 +980,8 @@ mod tests {
         assert!(text.contains("DEL_BYTES"), "header: {text}");
         assert!(
             text.lines()
-                .any(|l| l.contains("carol") && l.contains(" 4 ") && l.contains("100")),
+                .any(|l| l.split_whitespace().collect::<Vec<_>>()
+                    == ["5", "carol", "demo", "5", "1", "100"]),
             "summary line with fds/deleted bytes: {text}"
         );
         assert!(text.contains("KIND TOTALS:"), "{text}");

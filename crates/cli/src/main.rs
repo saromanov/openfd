@@ -9,13 +9,15 @@ use std::sync::Arc;
 
 use clap::Parser;
 
-use openfd_core::{Backend, FdEntry, FdSink, ProcessFilter, ProcessInfo, ScanOptions};
+use openfd_core::scanner::{denied_processes, hidden_sockets};
+use openfd_core::{Backend, FdEntry, FdSink, ProcessFilter, ProcessInfo, ScanOptions, SockInfo};
 
 use openfd::Args;
 use openfd::args::Command;
 use openfd::color::{ColorMode, Colors};
 use openfd::filters::Filters;
 use openfd::output::{Format, Printer};
+use openfd::sanitize::printable;
 
 fn main() -> ExitCode {
     let mut args = Args::parse();
@@ -50,6 +52,10 @@ fn main() -> ExitCode {
     let mut filters = Filters::default();
     if args.tree && (args.summary || args.terse || args.json || args.csv) {
         eprintln!("openfd: --tree works with the table output only (not -s/-t/-j/--csv)");
+        return ExitCode::from(2);
+    }
+    if args.summary && (args.terse || args.json || args.csv) {
+        eprintln!("openfd: --summary is a report of its own (not with -t/-j/--csv)");
         return ExitCode::from(2);
     }
     if let Some(spec) = &args.pid
@@ -126,7 +132,7 @@ fn main() -> ExitCode {
             eprintln!("openfd: --interval must be positive");
             return ExitCode::from(2);
         }
-        return wait_loop(backend.as_ref(), &opts, args.interval);
+        return wait_loop(backend.as_ref(), &opts, &shared_filters, args.interval);
     }
     if let Some(spec) = &args.top {
         let n = match spec.parse::<usize>() {
@@ -173,7 +179,17 @@ fn main() -> ExitCode {
 
 /// Block until no entry matches the filters, then exit 0. Useful for
 /// waiting on released files/ports during deploys: `openfd --wait --path X`.
-fn wait_loop(backend: &dyn Backend, opts: &ScanOptions, interval: f64) -> ExitCode {
+///
+/// "No visible match" is not "released": sockets of other users stay in the
+/// kernel's table, so the wait goes on for them. For files there is no such
+/// table, and the best we can do is to say that the answer is partial.
+fn wait_loop(
+    backend: &dyn Backend,
+    opts: &ScanOptions,
+    filters: &Filters,
+    interval: f64,
+) -> ExitCode {
+    let mut warned = false;
     loop {
         let matched = std::sync::atomic::AtomicU64::new(0);
         let sink = |_info: &std::sync::Arc<ProcessInfo>, _entry: &FdEntry| {
@@ -184,10 +200,60 @@ fn wait_loop(backend: &dyn Backend, opts: &ScanOptions, interval: f64) -> ExitCo
             return ExitCode::FAILURE;
         }
         if matched.load(std::sync::atomic::Ordering::Relaxed) == 0 {
-            return ExitCode::SUCCESS;
+            match hidden_match(opts, filters) {
+                Ok(Hidden::No) => return ExitCode::SUCCESS,
+                Ok(Hidden::Unknown(n)) => {
+                    eprintln!(
+                        "openfd: warning: {n} processes could not be inspected (permission denied); \
+                         they may still hold a match, run as root to be sure"
+                    );
+                    return ExitCode::SUCCESS;
+                }
+                Ok(Hidden::Socket(sock)) => {
+                    if !warned {
+                        eprintln!(
+                            "openfd: still waiting: {} {} is held by a process you cannot inspect \
+                             (run as root to see it)",
+                            sock.proto.tag(),
+                            sock.local
+                        );
+                        warned = true;
+                    }
+                }
+                Err(e) => {
+                    eprintln!("openfd: cannot tell whether a match is left: {e}");
+                    return ExitCode::FAILURE;
+                }
+            }
         }
         std::thread::sleep(std::time::Duration::from_secs_f64(interval.max(0.05)));
     }
+}
+
+/// What an empty scan may have missed for lack of permissions.
+enum Hidden {
+    No,
+    Socket(SockInfo),
+    Unknown(u64),
+}
+
+fn hidden_match(opts: &ScanOptions, filters: &Filters) -> io::Result<Hidden> {
+    if !filters.has_inet() {
+        return Ok(match denied_processes(opts)? {
+            0 => Hidden::No,
+            n => Hidden::Unknown(n),
+        });
+    }
+    let hidden = hidden_sockets(filters.sock_scope(), &|sock| filters.accepts_socket(sock))?;
+    let Some(sock) = hidden.into_iter().next() else {
+        return Ok(Hidden::No);
+    };
+    // With -p/-c/-u the socket counts only if one of the selected processes
+    // is itself unreadable; otherwise somebody else holds it.
+    if filters.selects_processes() && denied_processes(opts)? == 0 {
+        return Ok(Hidden::No);
+    }
+    Ok(Hidden::Socket(sock))
 }
 
 type FdCounts = std::collections::HashMap<u32, (String, String, u64)>;
@@ -204,13 +270,24 @@ struct FdState {
     comm: String,
     kind: &'static str,
     target: String,
+    inode: Option<u64>,
     deleted: bool,
 }
 
-fn snapshot_once(
-    backend: &dyn Backend,
-    opts: &ScanOptions,
-) -> io::Result<std::collections::BTreeMap<FdKey, FdState>> {
+impl FdState {
+    /// The same fd number may point to another file by the next tick
+    /// (dup2, close + open, log rotation). Unlinking is not a reopen.
+    fn same_file(&self, other: &FdState) -> bool {
+        self.kind == other.kind
+            && self.target == other.target
+            && match (self.inode, other.inode) {
+                (Some(a), Some(b)) => a == b,
+                _ => true,
+            }
+    }
+}
+
+fn snapshot_once(backend: &dyn Backend, opts: &ScanOptions) -> io::Result<Snapshot> {
     let map = std::sync::Mutex::new(std::collections::BTreeMap::new());
     let sink = |info: &std::sync::Arc<ProcessInfo>, entry: &FdEntry| {
         map.lock().unwrap().insert(
@@ -222,6 +299,7 @@ fn snapshot_once(
                 comm: info.comm.clone(),
                 kind: entry.kind.tag(),
                 target: entry.target.clone(),
+                inode: entry.inode,
                 deleted: entry.deleted,
             },
         );
@@ -252,38 +330,46 @@ fn run_watch(backend: &dyn Backend, opts: &ScanOptions, interval: f64, colors: C
             }
         };
 
-        let mut out = io::stdout().lock();
-        for (key, state) in next.iter() {
-            if !prev.contains_key(key) {
-                let _ = writeln!(
-                    out,
-                    "{} {:>6} {:<5} {:<19} {:<8} {}",
-                    colors.opened("+"),
-                    key.pid,
-                    key.fd,
-                    state.comm,
-                    state.kind,
-                    watch_target(state)
-                );
+        if let Err(e) = write_diff(&mut io::stdout().lock(), &prev, &next, &colors) {
+            // The reader is gone (`openfd --watch | head`): nothing left to do.
+            if e.kind() == io::ErrorKind::BrokenPipe {
+                return ExitCode::SUCCESS;
             }
+            eprintln!("openfd: write failed: {e}");
+            return ExitCode::FAILURE;
         }
-        for (key, state) in prev.iter() {
-            if !next.contains_key(key) {
-                let _ = writeln!(
-                    out,
-                    "{} {:>6} {:<5} {:<19} {:<8} {}",
-                    colors.closed("-"),
-                    key.pid,
-                    key.fd,
-                    state.comm,
-                    state.kind,
-                    watch_target(state)
-                );
-            }
-        }
-        let _ = out.flush();
         prev = next;
     }
+}
+
+type Snapshot = std::collections::BTreeMap<FdKey, FdState>;
+
+fn write_diff(
+    out: &mut dyn Write,
+    prev: &Snapshot,
+    next: &Snapshot,
+    colors: &Colors,
+) -> io::Result<()> {
+    let gone = |from: &Snapshot, key: &FdKey, state: &FdState| {
+        from.get(key).is_none_or(|other| !other.same_file(state))
+    };
+    let closed = prev.iter().filter(|(k, s)| gone(next, k, s));
+    let opened = next.iter().filter(|(k, s)| gone(prev, k, s));
+    let rows = closed
+        .map(|row| (colors.closed("-"), row))
+        .chain(opened.map(|row| (colors.opened("+"), row)));
+    for (sign, (key, state)) in rows {
+        writeln!(
+            out,
+            "{sign} {:>6} {:<5} {:<19} {:<8} {}",
+            key.pid,
+            key.fd,
+            printable(&state.comm),
+            state.kind,
+            printable(&watch_target(state))
+        )?;
+    }
+    out.flush()
 }
 
 fn watch_target(state: &FdState) -> String {
@@ -356,7 +442,7 @@ fn run_top(backend: &dyn Backend, opts: &ScanOptions, n: usize, interval: f64) -
         "PID", "USER", "COMMAND", "FDS", "DELTA"
     );
     for (pid, comm, user, count, delta) in rows {
-        let comm = comm.chars().take(19).collect::<String>();
+        let comm = printable(&comm).chars().take(19).collect::<String>();
         let user = user.chars().take(12).collect::<String>();
         let _ = writeln!(out, "{pid:<7} {user:<12} {comm:<19} {count:>6} {delta:>+7}");
     }
@@ -367,4 +453,45 @@ fn scan_sink(printer: Arc<Printer>) -> Box<FdSink<'static>> {
     Box::new(move |info, entry| {
         printer.write_row(info, entry);
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn snapshot(target: &str, inode: u64, deleted: bool) -> Snapshot {
+        let state = FdState {
+            comm: "x".to_string(),
+            kind: "file",
+            target: target.to_string(),
+            inode: Some(inode),
+            deleted,
+        };
+        [(FdKey { pid: 1, fd: 3 }, state)].into()
+    }
+
+    fn diff(a: &Snapshot, b: &Snapshot) -> Vec<String> {
+        let mut out = Vec::new();
+        write_diff(&mut out, a, b, &Colors::new(false)).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        text.lines().map(str::to_string).collect()
+    }
+
+    #[test]
+    fn a_reused_fd_number_is_a_close_and_an_open() {
+        let rows = diff(&snapshot("/a", 1, false), &snapshot("/b", 2, false));
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert!(rows[0].starts_with('-') && rows[0].ends_with("/a"));
+        assert!(rows[1].starts_with('+') && rows[1].ends_with("/b"));
+
+        // Same path, new file: a rotated log.
+        let rows = diff(&snapshot("/a", 1, false), &snapshot("/a", 2, false));
+        assert_eq!(rows.len(), 2, "{rows:?}");
+    }
+
+    #[test]
+    fn unlinking_an_open_file_is_not_an_event() {
+        let rows = diff(&snapshot("/a", 1, false), &snapshot("/a", 1, true));
+        assert!(rows.is_empty(), "{rows:?}");
+    }
 }

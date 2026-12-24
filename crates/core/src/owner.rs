@@ -233,15 +233,23 @@ fn classify_path(path: &str) -> Option<Owner> {
         }
     }
 
-    // User service: .../user@1000.service/app.slice/foo.service
+    // User service: .../user@1000.service/app.slice/foo.service. Desktop apps
+    // and terminals live in scopes instead (app.slice/app-foo.scope): those
+    // cannot be restarted, and `user@1000.service` around them is the user
+    // manager itself, not something to suggest restarting.
     if path.contains("user.slice")
         && let Some(unit) = path
             .split('/')
             .rev()
-            .find(|part| part.ends_with(".service"))
+            .find(|part| part.ends_with(".service") || part.ends_with(".scope"))
     {
+        let kind = if unit.ends_with(".scope") || unit.starts_with("user@") {
+            OwnerKind::UserSession
+        } else {
+            OwnerKind::UserService
+        };
         return Some(Owner {
-            kind: OwnerKind::UserService,
+            kind,
             name: unit.to_string(),
             container_id: None,
             cgroup: path.to_string(),
@@ -366,6 +374,23 @@ mod tests {
         assert_eq!(o.kind, OwnerKind::UserService);
         assert_eq!(o.name, "dbus.service");
         assert_eq!(o.label(), "dbus.service");
+    }
+
+    #[test]
+    fn user_manager_and_app_scopes_are_not_services() {
+        let base = "0::/user.slice/user-1000.slice/user@1000.service";
+        for (tail, name) in [
+            ("", "user@1000.service"),
+            ("/app.slice/app-firefox-42.scope", "app-firefox-42.scope"),
+            ("/init.scope", "init.scope"),
+        ] {
+            let o = parse_cgroup(&format!("{base}{tail}\n"));
+            assert_eq!(o.kind, OwnerKind::UserSession, "{tail}");
+            assert_eq!(o.name, name);
+        }
+        let o = parse_cgroup(&format!("{base}/app.slice/foo.service/worker\n"));
+        assert_eq!(o.kind, OwnerKind::UserService);
+        assert_eq!(o.name, "foo.service");
     }
 
     #[test]

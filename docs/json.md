@@ -31,7 +31,8 @@ target.
 | `fd` | number? | Descriptor number for `how: fd`. |
 | `target` | string | Path, socket endpoint or submount path. |
 | `deleted` | bool | The file was unlinked while open. |
-| `size` | number? | File size; for deleted files this is reclaimable space. |
+| `size` | number? | Apparent file size. |
+| `reclaimable` | number? | Deleted files only: disk space freed once the file is closed everywhere. Per file: deduplicate before summing over fds. |
 | `lock` | object? | `{"kind":"POSIX","mode":"WRITE","pid":812,"inode":12345}`. |
 | `sock` | object? | `{"proto":"TCP","local":"0.0.0.0:8080","remote":"10.0.0.5:40000","state":"LISTEN"}`. |
 | `owner.kind` | string | `systemd_unit`, `user_session`, `user_service`, `docker`, `podman`, `containerd`, `k8s_pod` or `unknown`. |
@@ -47,10 +48,10 @@ Optional fields are omitted, never emitted as `null`.
 ```json
 {"type":"summary","target":"/mnt/data","target_kind":"mount","fs":"ext4",
  "source":"/dev/sdb1","holders":4,"processes":3,"deleted_bytes":0,
- "time_wait":0,
+ "time_wait":0,"other_netns_pids":[],
  "hints":[{"owner":"nginx.service","command":"systemctl restart nginx.service",
  "reason":"holds fd 7"}],
- "incomplete":{"permission_denied":0}}
+ "incomplete":{"permission_denied":0,"hidden_sockets":0}}
 ```
 
 | Field | Type | Notes |
@@ -59,16 +60,18 @@ Optional fields are omitted, never emitted as `null`.
 | `fs` / `source` | string? | Mount filesystem type and source, mount targets only. |
 | `holders` | number | Every holder row, including submounts. |
 | `processes` | number | Distinct pids (submounts do not count). |
-| `deleted_bytes` | number | Total reclaimable bytes. |
+| `deleted_bytes` | number | Total reclaimable bytes, each file counted once. |
 | `time_wait` | number | TIME_WAIT sockets on the port (no owning process). |
+| `other_netns_pids` | array | Pids listening on the port in another network namespace; they do not make it busy here. |
 | `hints` | array | Empty with `--no-hints`. Every hint has a `reason`; `alternative` is optional. |
 | `incomplete.permission_denied` | number | Processes that could not be inspected. |
+| `incomplete.hidden_sockets` | number | Sockets on the port whose owner is not visible (another user or the kernel). |
 
 ### Exit codes
 
 | Code | Meaning |
 |---|---|
-| `0` | at least one holder found |
+| `0` | at least one holder found, or the port is busy with a hidden owner |
 | `1` | nothing holds the target |
 | `2` | error (bad target, `/proc` unavailable) |
 

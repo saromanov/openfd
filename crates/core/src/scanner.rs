@@ -9,15 +9,18 @@
 //!   memory stays flat and every core pulls its weight.
 //! - Zero unsafe.
 
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-use crate::classify::{classify, stat_link};
+use crate::classify::{classify, reclaimable_bytes, stat_link};
 use crate::passwd::UserTable;
-use crate::types::{Backend, FdEntry, FdKind, FdSink, ProcessInfo, ScanOptions};
+use crate::types::{
+    Backend, FdEntry, FdKind, FdSink, ProcessInfo, ScanOptions, SockInfo, SockScope,
+};
 
 /// Cap on the worker count: /proc walking is the workload, more than a few
 /// dozen threads buys nothing.
@@ -187,10 +190,11 @@ fn emit_process_fds(
             Err(_) => continue,
         };
 
-        // One stat of the fd link serves classification, inode, size and mode
-        // whenever a stat is needed at all (deleted entries and --sizes).
-        let cls_deleted_raw = raw.ends_with(" (deleted)") && !raw.starts_with("/memfd:");
-        let stat_meta = if cls_deleted_raw || opts.stat_all {
+        // One stat of the fd link serves classification, inode, size and
+        // mode. It goes through /proc/<pid>/fd, so it reaches the right file
+        // even when the process lives in another mount namespace.
+        let real_path = raw.starts_with('/') && !raw.starts_with("/memfd:");
+        let stat_meta = if !opts.skip_stat && (real_path || opts.stat_all) {
             stat_link(&link)
         } else {
             None
@@ -200,10 +204,16 @@ fn emit_process_fds(
         let mut size = None;
         let mut mode = None;
         let mut dev = None;
-        if let Some(meta) = &stat_meta {
+        let mut reclaimable = None;
+        if let Some(meta) = &stat_meta
+            && (opts.stat_all || cls.deleted)
+        {
             size = Some(meta.len());
             mode = Some(meta.mode());
             dev = Some(meta.dev());
+            if cls.deleted {
+                reclaimable = Some(reclaimable_bytes(meta));
+            }
         }
 
         let sock = match socks {
@@ -225,6 +235,7 @@ fn emit_process_fds(
                 anon_subtype: cls.anon_subtype.clone(),
                 deleted: cls.deleted,
                 size,
+                reclaimable,
                 pos: None,
                 flags: None,
                 inode: cls.inode,
@@ -251,6 +262,7 @@ fn emit_process_fds(
             anon_subtype: cls.anon_subtype,
             deleted: cls.deleted,
             size,
+            reclaimable,
             pos,
             flags,
             inode: cls.inode.or(fdinfo_ino),
@@ -288,6 +300,91 @@ fn read_fdinfo(pid: u32, fd: i32) -> (Option<u64>, Option<u32>, Option<u64>, Opt
         }
     }
     (pos, flags, ino, mnt_id)
+}
+
+/// Processes that pass `filter` but whose fds the kernel does not let us
+/// list. An empty scan result says nothing about what these hold.
+pub fn denied_processes(opts: &ScanOptions) -> io::Result<u64> {
+    let users = (!opts.numeric).then(UserTable::load);
+    let mut denied = 0;
+    for pid in list_pids()? {
+        let filter = opts.process_filter.as_ref();
+        if filter.is_some_and(|f| !f.accepts_pid(pid)) {
+            continue;
+        }
+        match fs::read_dir(format!("/proc/{pid}/fd")) {
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {}
+            _ => continue,
+        }
+        let Some(info) = read_process(pid, users.as_ref()) else {
+            continue;
+        };
+        if filter.is_none_or(|f| f.accepts(&info)) {
+            denied += 1;
+        }
+    }
+    Ok(denied)
+}
+
+/// Sockets accepted by `matches` that no visible process holds: their owner
+/// belongs to another user, or the kernel itself keeps them open (nfsd).
+/// The kernel lists every socket of the network namespace to any user, so a
+/// busy port is known to be busy even when its owner is hidden.
+pub fn hidden_sockets(
+    scope: SockScope,
+    matches: &dyn Fn(&SockInfo) -> bool,
+) -> io::Result<Vec<SockInfo>> {
+    let wanted = matching_inodes(scope, matches)?;
+    if wanted.is_empty() {
+        return Ok(Vec::new());
+    }
+    let seen = Mutex::new(HashSet::new());
+    let opts = ScanOptions::new()
+        .numeric()
+        .no_sockets()
+        .no_fdinfo()
+        .no_stat();
+    ProcBackend::new().scan(&opts, &|_info, entry| {
+        if let (FdKind::Socket, Some(inode)) = (entry.kind, entry.inode)
+            && wanted.contains_key(&inode)
+        {
+            seen.lock().unwrap().insert(inode);
+        }
+    })?;
+    drop_closed(scope, matches, wanted, &seen.into_inner().unwrap())
+}
+
+pub(crate) fn matching_inodes(
+    scope: SockScope,
+    matches: &dyn Fn(&SockInfo) -> bool,
+) -> io::Result<HashMap<u64, SockInfo>> {
+    let table = crate::sockdiag::dump_scope(scope)?;
+    Ok([table.tcp, table.udp, table.unix]
+        .into_iter()
+        .flatten()
+        .filter(|(_, sock)| matches(sock))
+        .collect())
+}
+
+/// `wanted` minus the attributed inodes, confirmed by a second dump: a socket
+/// closed while /proc was being read must not look like a hidden one.
+pub(crate) fn drop_closed(
+    scope: SockScope,
+    matches: &dyn Fn(&SockInfo) -> bool,
+    mut wanted: HashMap<u64, SockInfo>,
+    seen: &HashSet<u64>,
+) -> io::Result<Vec<SockInfo>> {
+    wanted.retain(|inode, _| !seen.contains(inode));
+    if wanted.is_empty() {
+        return Ok(Vec::new());
+    }
+    let now = matching_inodes(scope, matches)?;
+    let mut hidden: Vec<(u64, SockInfo)> = wanted
+        .into_iter()
+        .filter(|(inode, _)| now.contains_key(inode))
+        .collect();
+    hidden.sort_by_key(|(inode, _)| *inode);
+    Ok(hidden.into_iter().map(|(_, sock)| sock).collect())
 }
 
 fn read_process(pid: u32, users: Option<&UserTable>) -> Option<ProcessInfo> {
@@ -404,6 +501,51 @@ mod backend_tests {
             .no_sockets()
             .fd_filter(std::sync::Arc::new(|_e: &FdEntry| false));
         assert_eq!(no_entries_scan(&opts), 0);
+    }
+
+    #[test]
+    fn our_own_sockets_are_not_hidden() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let want = listener.local_addr().unwrap().port();
+        let matches = |s: &SockInfo| matches!(s.local, crate::types::SockAddr::Inet { port, .. } if port == want);
+        let scope = SockScope::inet_only(true, false);
+        assert_eq!(matching_inodes(scope, &matches).unwrap().len(), 1);
+        assert!(hidden_sockets(scope, &matches).unwrap().is_empty());
+
+        // With nobody attributed the open socket is hidden; once closed, the
+        // second dump drops it.
+        let wanted = matching_inodes(scope, &matches).unwrap();
+        let none = HashSet::new();
+        let hidden = drop_closed(scope, &matches, wanted.clone(), &none).unwrap();
+        assert_eq!(hidden.len(), 1);
+        drop(listener);
+        assert!(
+            drop_closed(scope, &matches, wanted, &none)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn our_own_process_is_not_denied() {
+        let me = std::process::id();
+        let opts = ScanOptions::new().process_filter(Arc::new(move |i: &ProcessInfo| i.pid == me));
+        assert_eq!(denied_processes(&opts).unwrap(), 0);
+    }
+
+    #[test]
+    fn no_stat_leaves_real_paths_unknown() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let path = file.path().to_string_lossy().into_owned();
+        let kinds = Mutex::new(Vec::new());
+        ProcBackend::new()
+            .scan(&ScanOptions::new().no_sockets().no_stat(), &|_i, e| {
+                if e.target == path {
+                    kinds.lock().unwrap().push((e.kind, e.size));
+                }
+            })
+            .unwrap();
+        assert_eq!(kinds.into_inner().unwrap(), [(FdKind::Unknown, None)]);
     }
 
     #[test]

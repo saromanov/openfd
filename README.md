@@ -54,7 +54,8 @@ openfd: 168 deleted file(s) hold 342770063 reclaimable bytes
   No DNS, no downloads, static binary, no runtime dependencies.
 - **Reclaimable bytes.** `--deleted` is not just a list — it sums the disk
   space held by unlinked-but-open files (the "why didn't the disk free up
-  after I deleted the log" case).
+  after I deleted the log" case). Allocated blocks are counted, once per file,
+  however many fds and processes share it.
 - **Sockets without shell glue.** TCP/UDP/unix endpoints and TCP states come
   from one bulk netlink SOCK_DIAG dump per scan, joined to fds by inode —
   no `ss`/`lsof`/`awk` pipelines.
@@ -98,7 +99,8 @@ openfd [OPTIONS]
       --path <SUBSTR>     match target paths by substring
       --dir <DIR>         only fds under DIR (lsof +D)
   -i, --inet [SPEC]       socket filter: bare -i, tcp, udp, unix, :443,
-                          tcp:443, @127.0.0.1:8080 (literal IPs, no DNS)
+                          tcp:443, @127.0.0.1:8080, @[::1]:80
+                          (literal IPs, no DNS)
   -d, --deleted           only unlinked-but-open files (reclaimable bytes)
   -t, --terse             print pids only
   -s, --summary           per-process summary + kind totals + top shared files
@@ -169,12 +171,14 @@ It reports every way a resource can be held (`fd`, `cwd`, `root`, `exe`,
 unit, user session, Docker/Podman/containerd container or Kubernetes pod via
 `/proc/<pid>/cgroup`, sums deleted-but-open bytes, and prints copy-pasteable
 hints with a reason. Hints are **never executed**. Mount targets match by
-`mnt_id`, so a dead NFS mount cannot block the scan in `D` state.
+`mnt_id` and files on network or FUSE mounts are never `stat`ed, so a dead NFS
+mount cannot block the scan in `D` state.
 
 `--json` streams one object per holder plus a summary; the schema is in
 [docs/json.md](docs/json.md). Exit codes match `fuser`/`grep`: `0` found,
 `1` nothing holds the target, `2` error. `-q` prints nothing and only sets
-the code.
+the code. A port held by a process you may not inspect is still busy: `why`
+says so and exits `0`.
 
 ### `openfd leak`: how soon will it hit `EMFILE`?
 
@@ -261,19 +265,21 @@ the kernel's, no more:
 
 | How openfd runs | What it sees |
 |---|---|
-| as your user | fds and sockets of **your own** processes only |
-| `sudo openfd` / `CAP_SYS_PTRACE` | every user's fds and the full socket table |
+| as your user | fds of **your own** processes; other sockets without their owner |
+| `sudo openfd` / `CAP_SYS_PTRACE` | every user's fds and the owner of every socket |
 | `/proc` mounted with `hidepid=2` | same as unprivileged; `sudo` still sees everything |
 
 - **Unprivileged.** `/proc/<pid>/fd` is readable only when the kernel grants
   ptrace access, so scans cover your own processes. The netlink SOCK_DIAG
-  dump is filtered the same way: the kernel returns only your own sockets.
-  If a source is inaccessible, openfd degrades gracefully — it prints what
-  it can instead of failing.
-- **With sudo / `CAP_SYS_PTRACE`.** Every process' fds become readable and
-  the SOCK_DIAG dump returns sockets of all users. Endpoints and TCP states
-  for other users' sockets come from that one bulk netlink dump, joined to
-  fds by socket inode — no shell pipelines over `ss`/`lsof`.
+  dump is not restricted: the kernel lists every socket of the network
+  namespace, but without the owner's fds openfd cannot name the process.
+  `why :PORT` and `--wait -i` use that to report a port as busy even when its
+  owner is hidden. For files there is no such table: `--wait --path` warns
+  when some processes could not be inspected.
+- **With sudo / `CAP_SYS_PTRACE`.** Every process' fds become readable, so
+  every socket gets its owner. Endpoints and TCP states come from one bulk
+  netlink dump, joined to fds by socket inode — no shell pipelines over
+  `ss`/`lsof`.
 - **`hidepid=2`.** Other users' `/proc/<pid>` entries disappear entirely.
   Unprivileged behavior does not change (it was already own-processes-only);
   running under `sudo` still sees the whole system.

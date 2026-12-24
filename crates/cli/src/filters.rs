@@ -23,13 +23,13 @@ impl InetFilter {
             return Ok(f);
         }
         let mut rest = spec;
-        if let Some(r) = rest.strip_prefix("tcp") {
+        if let Some(r) = strip_proto(rest, "tcp") {
             f.proto = Some(SockProto::Tcp);
             rest = r;
-        } else if let Some(r) = rest.strip_prefix("udp") {
+        } else if let Some(r) = strip_proto(rest, "udp") {
             f.proto = Some(SockProto::Udp);
             rest = r;
-        } else if let Some(r) = rest.strip_prefix("unix") {
+        } else if let Some(r) = strip_proto(rest, "unix") {
             f.unix = true;
             rest = r;
         }
@@ -48,9 +48,27 @@ impl InetFilter {
         // optional @addr with optional :port (lsof order), or :port alone
         // ("tcp:443")
         if let Some(r) = rest.strip_prefix('@') {
-            let (host, tail) = match r.split_once(':') {
-                Some((h, t)) => (h, Some(t)),
-                None => (r, None),
+            // IPv6 with a port needs brackets: @[::1]:80. A bare address
+            // (@::1) is taken whole.
+            let (host, tail) = if let Some(v6) = r.strip_prefix('[') {
+                let (host, tail) = v6
+                    .split_once(']')
+                    .ok_or_else(|| format!("missing ']' in {spec}"))?;
+                if tail.is_empty() {
+                    (host, None)
+                } else {
+                    let port = tail
+                        .strip_prefix(':')
+                        .ok_or_else(|| format!("unsupported -i syntax: {spec}"))?;
+                    (host, Some(port))
+                }
+            } else if r.parse::<IpAddr>().is_ok() {
+                (r, None)
+            } else {
+                match r.split_once(':') {
+                    Some((h, t)) => (h, Some(t)),
+                    None => (r, None),
+                }
             };
             if host.is_empty() {
                 return Err("empty address after '@'".to_string());
@@ -142,6 +160,13 @@ impl InetFilter {
     }
 }
 
+/// Case-insensitive protocol prefix: lsof accepts `TCP:80` as well.
+fn strip_proto<'a>(spec: &'a str, proto: &str) -> Option<&'a str> {
+    let head = spec.get(..proto.len())?;
+    head.eq_ignore_ascii_case(proto)
+        .then(|| &spec[proto.len()..])
+}
+
 /// Subset of the lsof 80/20 flag surface, AND-composed between groups,
 /// OR-composed inside one group (like lsof).
 #[derive(Debug, Default, Clone)]
@@ -203,6 +228,23 @@ impl Filters {
 
     pub fn matches(&self, info: &ProcessInfo, entry: &FdEntry) -> bool {
         self.matches_process(info) && self.matches_entry(entry)
+    }
+
+    /// Could an fd with this socket pass the entry filters, as far as the
+    /// socket alone can tell? Used for sockets whose owner is not visible.
+    pub fn accepts_socket(&self, sock: &SockInfo) -> bool {
+        // A socket has no path and is never "deleted".
+        let path_filters = !self.paths.is_empty() || !self.dirs.is_empty() || self.only_deleted;
+        !path_filters && self.inet.as_ref().is_some_and(|f| f.matches_sock(sock))
+    }
+
+    pub fn has_inet(&self) -> bool {
+        self.inet.is_some()
+    }
+
+    /// Is the scan restricted to some processes (`-p`, `-c`, `-u`)?
+    pub fn selects_processes(&self) -> bool {
+        !self.pids.is_empty() || !self.users.is_empty() || !self.commands.is_empty()
     }
 
     /// lsof `+D` equivalent: match paths strictly under (or equal to) DIR.
@@ -352,6 +394,7 @@ mod tests {
             anon_subtype: None,
             deleted,
             size: Some(10),
+            reclaimable: None,
             pos: None,
             flags: None,
             inode: None,
@@ -490,6 +533,7 @@ mod dir_tests {
             anon_subtype: None,
             deleted: false,
             size: None,
+            reclaimable: None,
             pos: None,
             flags: None,
             inode: None,
@@ -556,6 +600,7 @@ mod inet_tests {
             anon_subtype: None,
             deleted: false,
             size: None,
+            reclaimable: None,
             pos: None,
             flags: None,
             inode: Some(1),
@@ -587,6 +632,12 @@ mod inet_tests {
         assert!(InetFilter::parse("tcp1.2.3.4").is_err());
         assert!(InetFilter::parse("1.2.3.4").is_err());
         assert!(InetFilter::parse("@example.com").is_err(), "no DNS allowed");
+        assert!(InetFilter::parse("@[::1").is_err());
+        assert!(InetFilter::parse("@[::1]80").is_err());
+        assert!(
+            InetFilter::parse("tc\u{440}").is_err(),
+            "no char-boundary panic"
+        );
     }
 
     #[test]
@@ -603,6 +654,12 @@ mod inet_tests {
         assert_eq!(both.port, Some(443));
         assert_eq!(both.addr, Some("127.0.0.1".parse().unwrap()));
 
+        for (spec, port) in [("@::1", None), ("@[::1]", None), ("TCP@[::1]:80", Some(80))] {
+            let v6 = InetFilter::parse(spec).unwrap();
+            assert_eq!(v6.addr, Some("::1".parse().unwrap()), "{spec}");
+            assert_eq!(v6.port, port, "{spec}");
+        }
+
         let port = InetFilter::parse(":8080").unwrap();
         assert_eq!(port.port, Some(8080));
         assert!(port.proto.is_none());
@@ -618,6 +675,22 @@ mod inet_tests {
             None,
         );
         assert!(!f.matches(&info(), &unix), "bare -i means inet only");
+    }
+
+    #[test]
+    fn hidden_sockets_respect_the_other_filters() {
+        let sock = sock_entry(SockProto::Tcp, inet("127.0.0.1", 80), None)
+            .sock
+            .unwrap();
+        let mut f = Filters::default();
+        assert!(!f.accepts_socket(&sock), "no -i, nothing to report");
+        f.set_inet(":80").unwrap();
+        assert!(f.accepts_socket(&sock));
+        assert!(!f.selects_processes());
+        f.set_commands("nginx");
+        assert!(f.selects_processes());
+        f.set_paths("/var");
+        assert!(!f.accepts_socket(&sock), "a socket has no path");
     }
 
     #[test]
@@ -677,6 +750,7 @@ mod inet_tests {
             anon_subtype: None,
             deleted: false,
             size: None,
+            reclaimable: None,
             pos: None,
             flags: None,
             inode: None,
@@ -706,6 +780,7 @@ mod inet_tests {
             anon_subtype: None,
             deleted: false,
             size: None,
+            reclaimable: None,
             pos: None,
             flags: None,
             inode: None,

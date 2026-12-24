@@ -225,6 +225,7 @@ mod tests {
             anon_subtype: None,
             deleted: false,
             size: None,
+            reclaimable: None,
             pos: None,
             flags: None,
             inode: None,

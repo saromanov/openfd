@@ -95,15 +95,10 @@ pub(super) fn classify(raw: &str, meta: Option<&fs::Metadata>) -> Classified {
         };
     }
 
-    // Real path on disk: let stat decide the kind. The caller stats the
-    // /proc fd link when it needs size anyway; stat by path is the fallback
-    // for scans that skip stat (it still works for files only reachable
-    // through the fd).
-    let stat = match meta {
-        Some(m) => Some((m.ino(), m.mode())),
-        None => stat_file(raw).map(|m| (m.ino(), m.mode())),
-    };
-    match stat {
+    // Real path on disk: the caller's stat of the /proc fd link decides the
+    // kind. Never stat `raw` itself: it belongs to the mount namespace of the
+    // owning process, and a dead network filesystem would block us.
+    match meta.map(|m| (m.ino(), m.mode())) {
         Some((ino, mode)) => Classified {
             kind: kind_from_mode(mode),
             target: raw.to_string(),
@@ -127,8 +122,15 @@ pub(super) fn stat_link(link: &std::path::Path) -> Option<fs::Metadata> {
     fs::metadata(link).ok()
 }
 
-fn stat_file(path: &str) -> Option<fs::Metadata> {
-    fs::metadata(path).ok()
+/// Disk space freed when the last reference to a deleted file goes away.
+/// Allocated blocks, not the apparent size (sparse files); a file that still
+/// has a hard link elsewhere frees nothing.
+pub(super) fn reclaimable_bytes(meta: &fs::Metadata) -> u64 {
+    if meta.nlink() > 0 {
+        0
+    } else {
+        meta.blocks() * 512
+    }
 }
 
 pub(crate) fn kind_from_mode(mode: u32) -> FdKind {
@@ -201,6 +203,35 @@ mod tests {
     fn plain_memfd() {
         let c = classify("/memfd:juju", None);
         assert_eq!(c.kind, FdKind::Memfd);
+    }
+
+    #[test]
+    fn a_real_path_is_never_stat_ed_by_name() {
+        // `/` exists, yet without caller metadata the kind stays unknown.
+        let c = classify("/", None);
+        assert_eq!(c.kind, FdKind::Unknown);
+        assert_eq!(c.inode, None);
+    }
+
+    #[test]
+    fn reclaimable_counts_blocks_and_respects_hard_links() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data");
+        let mut f = fs::File::create(&path).unwrap();
+        f.write_all(&[1u8; 65536]).unwrap();
+        f.sync_all().unwrap();
+        let link = dir.path().join("link");
+        fs::hard_link(&path, &link).unwrap();
+        fs::remove_file(&path).unwrap();
+        assert_eq!(reclaimable_bytes(&f.metadata().unwrap()), 0);
+        fs::remove_file(&link).unwrap();
+        let meta = f.metadata().unwrap();
+        assert_eq!(reclaimable_bytes(&meta), meta.blocks() * 512);
+
+        let sparse = tempfile::tempfile().unwrap();
+        sparse.set_len(1 << 30).unwrap();
+        assert!(reclaimable_bytes(&sparse.metadata().unwrap()) < 1 << 20);
     }
 
     #[test]

@@ -23,6 +23,7 @@ use openfd_core::{Backend, FdEntry, FdSink, ProcessFilter, ProcessInfo, ScanOpti
 
 use crate::args::LeakArgs;
 use crate::filters::Filters;
+use crate::sanitize::printable;
 
 const EXIT_OK: u8 = 0;
 const EXIT_LEAK: u8 = 1;
@@ -502,8 +503,13 @@ fn write_leak(out: &mut dyn Write, leak: &Leak, users: &UserTable) -> io::Result
     let owner = owner_label(&leak.owner);
     writeln!(out)?;
     match &owner {
-        Some(label) => writeln!(out, "pid {}  {}  ({user}, {label})", leak.pid, leak.comm)?,
-        None => writeln!(out, "pid {}  {}  ({user})", leak.pid, leak.comm)?,
+        Some(label) => writeln!(
+            out,
+            "pid {}  {}  ({user}, {label})",
+            leak.pid,
+            printable(&leak.comm)
+        )?,
+        None => writeln!(out, "pid {}  {}  ({user})", leak.pid, printable(&leak.comm))?,
     }
 
     match leak.limit {
@@ -538,7 +544,7 @@ fn write_leak(out: &mut dyn Write, leak: &Leak, users: &UserTable) -> io::Result
     if !leak.breakdown.is_empty() {
         writeln!(out, "  breakdown  (new fds since start, by signature)")?;
         for (signature, delta) in &leak.breakdown {
-            writeln!(out, "    +{delta:<6} {signature}")?;
+            writeln!(out, "    +{delta:<6} {}", printable(signature))?;
         }
     }
     writeln!(out, "  verdict    {}", leak.verdict())

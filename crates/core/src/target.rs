@@ -72,9 +72,19 @@ impl Target {
     /// Resolve a path target. `force_mount` treats any directory as a mount
     /// even when it is not a mountpoint root (the `--mount` flag).
     pub fn detect_path(spec: &str, force_mount: bool) -> std::io::Result<Self> {
+        let entries = mounts::self_mountinfo()?;
+        // A network or FUSE mountpoint named literally is resolved from
+        // mountinfo alone: `stat` on a dead one never returns.
+        let literal = spec.trim_end_matches('/');
+        if let Some(mount) = mounts::mount_at(&entries, literal)
+            && literal == mount.mount_point
+            && mounts::may_block(&mount.fstype)
+        {
+            return Ok(Self::for_mount(literal.to_string(), mount, &entries));
+        }
+
         let meta = std::fs::metadata(spec)?;
         let canonical = std::fs::canonicalize(spec)?;
-        let entries = mounts::self_mountinfo()?;
         let display = canonical.to_string_lossy().into_owned();
 
         if force_mount || meta.is_dir() {

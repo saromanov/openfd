@@ -16,11 +16,15 @@ use openfd_core::{LockRecord, SockAddr, SockInfo, SockProto};
 
 use crate::args::WhyArgs;
 use crate::filters::InetFilter;
+use crate::sanitize::printable;
 
 /// Exit codes follow `fuser` and `grep`: 0 found, 1 not found, 2 error.
 const EXIT_FOUND: u8 = 0;
 const EXIT_NOT_FOUND: u8 = 1;
 const EXIT_ERROR: u8 = 2;
+
+/// A busy server port has thousands of connections; a few rows are enough.
+const MAX_HIDDEN_ROWS: usize = 5;
 
 pub fn run(args: WhyArgs) -> ExitCode {
     let target = match resolve_target(&args) {
@@ -68,10 +72,10 @@ pub fn run(args: WhyArgs) -> ExitCode {
         }
     }
 
-    if report.holders.is_empty() {
-        ExitCode::from(EXIT_NOT_FOUND)
-    } else {
+    if report.is_held() {
         ExitCode::from(EXIT_FOUND)
+    } else {
+        ExitCode::from(EXIT_NOT_FOUND)
     }
 }
 
@@ -135,7 +139,12 @@ fn write_table(
             Some(SockProto::Udp) => "udp",
             _ => "tcp",
         };
-        writeln!(out, ":{}/{proto}", target.port.unwrap_or(0))?;
+        let free = if report.is_held() {
+            ""
+        } else {
+            ": nothing holds it"
+        };
+        writeln!(out, ":{}/{proto}{free}", target.port.unwrap_or(0))?;
     } else if real.is_empty() && submounts.is_empty() {
         writeln!(out, "{}: nothing holds it", target.describe())?;
     } else {
@@ -172,17 +181,47 @@ fn write_table(
             writeln!(
                 out,
                 "{:<24} {:>7} {:<16} {:<8} {}",
-                truncate(&holder.owner_key(), 24),
+                truncate(&printable(&holder.owner_key()), 24),
                 holder.pid,
-                truncate(&holder.comm, 16),
+                truncate(&printable(&holder.comm), 16),
                 truncate(&holder.how_label(), 8),
-                target_text
+                printable(&target_text)
             )?;
         }
     }
 
+    if !report.hidden.is_empty() {
+        writeln!(out)?;
+        for sock in report.hidden.iter().take(MAX_HIDDEN_ROWS) {
+            writeln!(
+                out,
+                "{}: held, but its owner is not visible",
+                sock_text(sock)
+            )?;
+        }
+        if report.hidden.len() > MAX_HIDDEN_ROWS {
+            writeln!(
+                out,
+                "... and {} more",
+                report.hidden.len() - MAX_HIDDEN_ROWS
+            )?;
+        }
+        writeln!(
+            out,
+            "warning: the owner is another user's process or the kernel; run as root to see it"
+        )?;
+    }
+
+    for (pid, comm) in &report.other_netns {
+        writeln!(
+            out,
+            "also: pid {pid} ({}) listens on this port in another network namespace (no conflict here)",
+            printable(comm)
+        )?;
+    }
+
     for sub in &submounts {
-        writeln!(out, "submount {} blocks umount", sub.target)?;
+        writeln!(out, "submount {} blocks umount", printable(&sub.target))?;
     }
 
     if !submounts.is_empty() {
@@ -191,7 +230,7 @@ fn write_table(
             "hint: unmount {} first, `umount` fails while anything is mounted under the target",
             submounts
                 .iter()
-                .map(|s| s.target.as_str())
+                .map(|s| printable(&s.target))
                 .collect::<Vec<_>>()
                 .join(", ")
         )?;
@@ -228,9 +267,16 @@ fn write_table(
     if !hints.is_empty() {
         writeln!(out)?;
         writeln!(out, "fix:")?;
+        // One very long command must not push every reason off the screen.
         let width = hints.iter().map(|h| h.command.len()).max().unwrap_or(0);
+        let width = width.min(60);
         for hint in hints {
-            writeln!(out, "  {:<width$}  # {}", hint.command, hint.reason)?;
+            writeln!(
+                out,
+                "  {:<width$}  # {}",
+                printable(&hint.command),
+                printable(&hint.reason)
+            )?;
             if let Some(alt) = &hint.alternative {
                 writeln!(out, "  or {alt}")?;
             }
@@ -316,6 +362,8 @@ struct JsonHolder<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     size: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    reclaimable: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     lock: Option<JsonLock>,
     #[serde(skip_serializing_if = "Option::is_none")]
     sock: Option<JsonSock>,
@@ -337,6 +385,7 @@ struct JsonHint {
 #[derive(Debug, Serialize)]
 struct JsonIncomplete {
     permission_denied: u64,
+    hidden_sockets: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -353,6 +402,7 @@ struct JsonSummary<'a> {
     processes: usize,
     deleted_bytes: u64,
     time_wait: u64,
+    other_netns_pids: Vec<u32>,
     hints: Vec<JsonHint>,
     incomplete: JsonIncomplete,
 }
@@ -376,6 +426,7 @@ fn write_json(
             target: &holder.target,
             deleted: holder.deleted,
             size: holder.size,
+            reclaimable: holder.reclaimable,
             lock: holder.lock.as_ref().map(JsonLock::from),
             sock: holder.sock.as_ref().map(|s| JsonSock {
                 proto: s.proto.tag(),
@@ -405,6 +456,7 @@ fn write_json(
         processes: report.process_count(),
         deleted_bytes: report.deleted_bytes(),
         time_wait: report.time_wait,
+        other_netns_pids: report.other_netns.iter().map(|(pid, _)| *pid).collect(),
         hints: hints
             .iter()
             .map(|h| JsonHint {
@@ -416,6 +468,7 @@ fn write_json(
             .collect(),
         incomplete: JsonIncomplete {
             permission_denied: report.denied,
+            hidden_sockets: report.hidden.len(),
         },
     };
     serde_json::to_writer(&mut *out, &summary)?;
@@ -539,6 +592,7 @@ mod tests {
             target: target.to_string(),
             deleted: false,
             size: None,
+            reclaimable: None,
             lock: None,
             sock,
             inode: Some(10),
@@ -552,8 +606,7 @@ mod tests {
     fn report(holders: Vec<Holder>) -> HolderReport {
         HolderReport {
             holders,
-            denied: 0,
-            time_wait: 0,
+            ..HolderReport::default()
         }
     }
 
@@ -570,7 +623,7 @@ mod tests {
             None,
         );
         fd_holder.deleted = true;
-        fd_holder.size = Some(2 * (1 << 30));
+        fd_holder.reclaimable = Some(2 * (1 << 30));
         fd_holder.lock = Some(lock);
         fd_holder.other_namespace = true;
         let mut sock_holder = holder(
@@ -616,6 +669,47 @@ mod tests {
         );
         assert!(text.contains("systemctl reload nginx.service"), "{text}");
         assert!(text.contains("or : > /proc/42/fd/7"), "{text}");
+    }
+
+    #[test]
+    fn hidden_and_foreign_listeners_are_explained() {
+        let sock = SockInfo {
+            proto: SockProto::Tcp,
+            family: openfd_core::AddrFamily::V4,
+            local: SockAddr::Inet {
+                addr: "127.0.0.1".parse().unwrap(),
+                port: 631,
+            },
+            remote: None,
+            state: Some("LISTEN"),
+        };
+        let target = Target::for_port(631, None);
+        let render = |r: &HolderReport| {
+            let mut out = Vec::new();
+            write_table(&mut out, &target, r, &[]).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+
+        let mut r = report(vec![]);
+        r.hidden = vec![sock; 7];
+        assert!(r.is_held());
+        let text = render(&r);
+        assert!(text.contains("tcp 127.0.0.1:631 LISTEN: held"), "{text}");
+        assert!(text.contains("... and 2 more"), "{text}");
+        assert!(text.contains("run as root"), "{text}");
+
+        let mut r = report(vec![]);
+        r.other_netns = vec![(42, "ngi\nnx".to_string())];
+        assert!(!r.is_held(), "another namespace does not make it busy");
+        let text = render(&r);
+        assert!(text.contains("nothing holds it"), "{text}");
+        assert!(text.contains("pid 42 (ngi\\nnx) listens"), "{text}");
+
+        let mut out = Vec::new();
+        write_json(&mut out, &target, &r, &[], None).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(v["other_netns_pids"][0], 42);
+        assert_eq!(v["incomplete"]["hidden_sockets"], 0);
     }
 
     #[test]

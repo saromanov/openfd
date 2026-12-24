@@ -7,6 +7,7 @@ pub mod color;
 pub mod filters;
 pub mod leak;
 pub mod output;
+pub mod sanitize;
 pub mod why;
 
 pub use args::{Args, cli_command};
