@@ -45,6 +45,14 @@ pub fn unescape_mountinfo(field: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Can a `stat` on this filesystem hang on an unreachable server (or a stuck
+/// userspace daemon)?
+pub fn may_block(fstype: &str) -> bool {
+    is_network_fs(fstype)
+        || matches!(fstype, "virtiofs" | "autofs" | "fuse")
+        || fstype.starts_with("fuse.")
+}
+
 /// Parse a whole mountinfo file.
 pub fn parse_mountinfo(content: &str) -> Vec<MountEntry> {
     let mut out = Vec::new();
@@ -192,6 +200,16 @@ mod tests {
 33 30 0:50 / /var/lib/docker/overlay2/x/merged rw - overlay overlay rw
 34 30 8:3 / /media/My\\040Disk rw - ext4 /dev/sdc1 rw
 ";
+
+    #[test]
+    fn blocking_filesystems() {
+        for fs in ["nfs4", "cifs", "fuse.sshfs", "fuse.portal", "autofs"] {
+            assert!(may_block(fs), "{fs}");
+        }
+        for fs in ["ext4", "btrfs", "overlay", "tmpfs", "fuseblk"] {
+            assert!(!may_block(fs), "{fs}");
+        }
+    }
 
     #[test]
     fn parses_ids_types_and_sources() {

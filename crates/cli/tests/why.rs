@@ -216,6 +216,27 @@ fn mmap_holder_is_found() {
 }
 
 #[test]
+fn mmap_only_holder_with_a_space_in_the_path_is_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("my lib.bin");
+    fs::write(&file, vec![0u8; 4096]).unwrap();
+    // Python's mmap keeps a dup of the fd, so close every fd above stderr:
+    // the mapping is then the only reference left.
+    let script = format!(
+        "exec python3 -c 'import mmap,os,time; f=open(\"{}\",\"rb\"); m=mmap.mmap(f.fileno(),0,prot=mmap.PROT_READ); os.closerange(3,64); time.sleep(30)'",
+        file.to_string_lossy()
+    );
+    let _child = spawn(&script);
+
+    let found = eventually(|| {
+        let out = openfd(&["why", "--no-hints", &file.to_string_lossy()]);
+        let text = stdout(&out);
+        out.status.code() == Some(0) && text.contains("mmap") && !text.contains("fd 3")
+    });
+    assert!(found, "a mapping alone must be reported");
+}
+
+#[test]
 fn deleted_file_bytes_are_summed() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("gone.log");

@@ -47,7 +47,7 @@ fn hint_for(holder: &Holder) -> Option<Hint> {
         OwnerKind::SystemdUnit => {
             if holder.deleted && holder.fd.is_some() {
                 let size = holder
-                    .size
+                    .reclaimable
                     .map(format_bytes)
                     .map(|s| format!(" ({s})"))
                     .unwrap_or_default();
@@ -95,12 +95,34 @@ fn hint_for(holder: &Holder) -> Option<Hint> {
             reason: format!("containerd container {owner} holds the target"),
             alternative: None,
         }),
-        OwnerKind::K8sPod => Some(Hint {
-            owner: owner.clone(),
-            command: format!("kubectl delete pod {}", holder.owner.name),
-            reason: format!("{owner} holds the target (delete or restart the workload)"),
-            alternative: None,
-        }),
+        // The cgroup carries the pod uid, and kubectl only takes names: look
+        // the name up first.
+        OwnerKind::K8sPod => {
+            let by_container = holder
+                .owner
+                .container_id
+                .as_ref()
+                .map(|id| format!("crictl ps --id {id}"));
+            let by_uid = (!holder.owner.name.is_empty()).then(|| {
+                format!(
+                    "kubectl get pods -A -o custom-columns=NS:.metadata.namespace,NAME:.metadata.name,UID:.metadata.uid | grep {}",
+                    holder.owner.name
+                )
+            });
+            let (command, alternative) = match (by_uid, by_container) {
+                (Some(uid), container) => (uid, container),
+                (None, Some(container)) => (container, None),
+                (None, None) => return None,
+            };
+            Some(Hint {
+                reason: format!(
+                    "{owner} holds the target: find its name, then delete it or restart the workload"
+                ),
+                owner,
+                command,
+                alternative,
+            })
+        }
         OwnerKind::UserSession | OwnerKind::Unknown => {
             if holder.how == HolderKind::Cwd && holder.tty.is_some() {
                 let tty = holder.tty.as_deref().unwrap_or("tty");
@@ -125,7 +147,7 @@ fn hint_for(holder: &Holder) -> Option<Hint> {
                     reason: format!(
                         "truncate in place: frees {} without a restart",
                         holder
-                            .size
+                            .reclaimable
                             .map(format_bytes)
                             .unwrap_or_else(|| "space".to_string())
                     ),
@@ -194,6 +216,7 @@ mod tests {
             target: "/mnt/data/log".to_string(),
             deleted: false,
             size: None,
+            reclaimable: None,
             lock: None,
             sock: None,
             inode: Some(1),
@@ -222,7 +245,8 @@ mod tests {
             HolderKind::Fd,
         );
         h.deleted = true;
-        h.size = Some(2 * (1 << 30));
+        h.size = Some(5 * (1 << 30));
+        h.reclaimable = Some(2 * (1 << 30));
         let hints = build_hints(&[h]);
         assert_eq!(hints[0].command, "systemctl reload postgresql.service");
         assert!(hints[0].reason.contains("deleted fd 7"));
@@ -255,8 +279,19 @@ mod tests {
     #[test]
     fn k8s_hint_is_generic_and_makes_no_api_call() {
         let hints = build_hints(&[holder(owner(OwnerKind::K8sPod, "1f2e3d4c"), HolderKind::Fd)]);
-        assert_eq!(hints[0].command, "kubectl delete pod 1f2e3d4c");
-        assert!(hints[0].reason.contains("delete or restart"));
+        assert!(
+            hints[0].command.starts_with("kubectl get pods -A"),
+            "a uid is not a pod name: {}",
+            hints[0].command
+        );
+        assert!(hints[0].command.ends_with("grep 1f2e3d4c"));
+        assert!(hints[0].reason.contains("restart the workload"));
+
+        let mut unnamed = owner(OwnerKind::K8sPod, "");
+        unnamed.container_id = Some("aa11bb22cc33".to_string());
+        let hints = build_hints(&[holder(unnamed, HolderKind::Fd)]);
+        assert_eq!(hints[0].command, "crictl ps --id aa11bb22cc33");
+        assert!(build_hints(&[holder(owner(OwnerKind::K8sPod, ""), HolderKind::Fd)]).is_empty());
     }
 
     #[test]
@@ -276,7 +311,7 @@ mod tests {
     fn deleted_file_without_owner_gets_truncate_first() {
         let mut h = holder(owner(OwnerKind::Unknown, ""), HolderKind::Fd);
         h.deleted = true;
-        h.size = Some(1024);
+        h.reclaimable = Some(1024);
         let hints = build_hints(&[h]);
         assert_eq!(hints[0].command, ": > /proc/812/fd/7");
         assert!(hints[0].reason.contains("1.0 KiB"));

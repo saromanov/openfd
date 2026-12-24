@@ -48,7 +48,7 @@ pub struct Args {
     pub interval: f64,
 
     /// Internet/socket filter, lsof-style: `-i` (any inet), `-i tcp`,
-    /// `-i :443`, `-i tcp:443`, `-i @127.0.0.1:8080`, `-i unix`
+    /// `-i :443`, `-i tcp:443`, `-i @127.0.0.1:8080`, `-i @[::1]:80`, `-i unix`
     #[arg(short = 'i', long = "inet", value_name = "[PROTO][:PORT][@ADDR]",
           num_args = 0..=1, default_missing_value = "")]
     pub inet: Option<String>,

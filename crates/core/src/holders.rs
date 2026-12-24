@@ -7,12 +7,15 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use crate::classify::{reclaimable_bytes, stat_link};
 use crate::locks::{self, LockRecord};
 use crate::mounts::path_within;
 use crate::owner::{Owner, OwnerKind, parse_cgroup};
+use crate::scanner;
 use crate::sockdiag;
 use crate::target::{Target, TargetKind};
 use crate::types::{
@@ -66,8 +69,10 @@ pub struct Holder {
     /// Path, socket endpoint or submount path.
     pub target: String,
     pub deleted: bool,
-    /// Bytes reclaimable when the file is deleted and still open.
+    /// Apparent file size.
     pub size: Option<u64>,
+    /// Disk space the deleted file holds (see [`FdEntry::reclaimable`]).
+    pub reclaimable: Option<u64>,
     pub lock: Option<LockRecord>,
     pub sock: Option<SockInfo>,
     /// File identity of an fd holder, used to join `/proc/locks`.
@@ -106,6 +111,12 @@ pub struct HolderReport {
     pub denied: u64,
     /// TIME_WAIT sockets on the port, when the target is a port.
     pub time_wait: u64,
+    /// Sockets on the port that no visible process holds: the port is busy,
+    /// but its owner belongs to another user or to the kernel.
+    pub hidden: Vec<SockInfo>,
+    /// Processes listening on the same port in another network namespace.
+    /// They do not make the port busy here.
+    pub other_netns: Vec<(u32, String)>,
 }
 
 impl HolderReport {
@@ -119,17 +130,31 @@ impl HolderReport {
             .len()
     }
 
-    /// Sum of reclaimable bytes from deleted-but-open files.
-    pub fn deleted_bytes(&self) -> u64 {
+    /// Is the target known to be in use, even if the owner is not visible?
+    pub fn is_held(&self) -> bool {
+        !self.holders.is_empty() || !self.hidden.is_empty()
+    }
+
+    /// Deleted files held through an fd, one holder per file: several fds of
+    /// one file (dup, fork) hold its space only once.
+    fn deleted_files(&self) -> impl Iterator<Item = &Holder> {
+        let mut seen = HashSet::new();
         self.holders
             .iter()
-            .filter(|h| h.deleted)
-            .filter_map(|h| h.size)
-            .sum()
+            .filter(|h| h.deleted && h.how == HolderKind::Fd)
+            .filter(move |h| match (h.dev, h.inode) {
+                (Some(dev), Some(inode)) => seen.insert((dev, inode)),
+                _ => true,
+            })
+    }
+
+    /// Sum of reclaimable bytes from deleted-but-open files.
+    pub fn deleted_bytes(&self) -> u64 {
+        self.deleted_files().filter_map(|h| h.reclaimable).sum()
     }
 
     pub fn deleted_count(&self) -> usize {
-        self.holders.iter().filter(|h| h.deleted).count()
+        self.deleted_files().count()
     }
 }
 
@@ -200,14 +225,27 @@ fn collect_port(
         Some(SockProto::Udp) => SockScope::inet_only(false, true),
         _ => SockScope::inet_only(true, true),
     };
-    let table = sockdiag::dump_scope(scope).unwrap_or_default();
+    let table = sockdiag::dump_scope(scope)?;
+    let foreign = foreign_listeners(target, metas.keys().copied());
     report.time_wait = target.port.map(|p| table.time_wait_for(p)).unwrap_or(0);
 
     let found = Mutex::new(Vec::new());
-    let scan_opts = crate::types::ScanOptions::new().no_sockets().no_fdinfo();
+    let other_netns = Mutex::new(BTreeMap::new());
+    let scan_opts = crate::types::ScanOptions::new()
+        .no_sockets()
+        .no_fdinfo()
+        .no_stat();
     let pid_map: HashMap<u32, &ProcMeta> = metas.iter().map(|(p, m)| (*p, m)).collect();
     let sink = |info: &Arc<ProcessInfo>, entry: &FdEntry| {
-        let Some(sock) = table.get(entry.inode.unwrap_or(u64::MAX)) else {
+        let (FdKind::Socket, Some(inode)) = (entry.kind, entry.inode) else {
+            return;
+        };
+        if foreign.contains(&inode) {
+            let mut others = other_netns.lock().unwrap();
+            others.insert(info.pid, info.comm.clone());
+            return;
+        }
+        let Some(sock) = table.get(inode) else {
             return;
         };
         if !sock_matches(target, sock) {
@@ -222,11 +260,69 @@ fn collect_port(
     };
     scan(&scan_opts, &sink)?;
     report.holders = found.into_inner().unwrap();
+    report.other_netns = other_netns.into_inner().unwrap().into_iter().collect();
+
+    let matches = |sock: &SockInfo| sock_matches(target, sock);
+    let wanted = [table.tcp, table.udp]
+        .into_iter()
+        .flatten()
+        .filter(|(_, sock)| matches(sock))
+        .collect();
+    let seen = report.holders.iter().filter_map(|h| h.inode).collect();
+    report.hidden = scanner::drop_closed(scope, &matches, wanted, &seen)?;
     // Owners are useful even when unresolved: the hint engine falls back to
     // `kill <pid>`, which is honest.
     let _ = opts;
     sort_holders(&mut report.holders);
     Ok(())
+}
+
+/// Socket inodes listening on the target port in network namespaces other
+/// than ours, read from `/proc/<pid>/net`. SOCK_DIAG only covers our own.
+fn foreign_listeners(target: &Target, pids: impl Iterator<Item = u32>) -> HashSet<u64> {
+    let mut inodes = HashSet::new();
+    let Ok(own) = fs::read_link("/proc/self/ns/net") else {
+        return inodes;
+    };
+    let mut visited = HashSet::from([own]);
+    for pid in pids {
+        let Ok(ns) = fs::read_link(format!("/proc/{pid}/ns/net")) else {
+            continue;
+        };
+        if !visited.insert(ns) {
+            continue;
+        }
+        // 0A is LISTEN; 07 is what an unconnected UDP socket reports.
+        for (proto, state) in [(SockProto::Tcp, "0A"), (SockProto::Udp, "07")] {
+            if target.proto.is_some_and(|p| p != proto) {
+                continue;
+            }
+            let name = proto.tag().to_ascii_lowercase();
+            for file in [name.clone(), format!("{name}6")] {
+                if let Ok(content) = fs::read_to_string(format!("/proc/{pid}/net/{file}")) {
+                    let port = target.port.unwrap_or(0);
+                    inodes.extend(parse_proc_net(&content, port, state));
+                }
+            }
+        }
+    }
+    inodes
+}
+
+/// Inodes in a `/proc/net/{tcp,udp}` table with this local port and state.
+fn parse_proc_net(content: &str, port: u16, state: &str) -> Vec<u64> {
+    content
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            // sl local rem st tx:rx tr:tm retrnsmt uid timeout inode
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            let (_, local_port) = fields.get(1)?.rsplit_once(':')?;
+            let hit = u16::from_str_radix(local_port, 16).ok()? == port && *fields.get(3)? == state;
+            hit.then(|| fields.get(9)?.parse().ok()).flatten()
+        })
+        .filter(|inode| *inode != 0)
+        .collect()
 }
 
 fn collect_paths(
@@ -243,9 +339,22 @@ fn collect_paths(
     let mut scan_opts = crate::types::ScanOptions::new()
         .no_sockets()
         .parallel_min_pids(1);
-    if !mount_mode {
-        scan_opts = scan_opts.stat_all();
-    }
+    scan_opts = if mount_mode {
+        scan_opts.no_stat()
+    } else {
+        scan_opts.stat_all()
+    };
+    // Deleted files still need a stat for their size: allowed only on mounts
+    // that cannot hang.
+    let safe_mounts: HashSet<u64> = if mount_mode {
+        crate::mounts::self_mountinfo()?
+            .iter()
+            .filter(|m| !crate::mounts::may_block(&m.fstype))
+            .map(|m| m.mount_id)
+            .collect()
+    } else {
+        HashSet::new()
+    };
 
     let found: Mutex<Vec<Holder>> = Mutex::new(Vec::new());
     let sink = |info: &Arc<ProcessInfo>, entry: &FdEntry| {
@@ -255,10 +364,17 @@ fn collect_paths(
         if !fd_matches(target, entry) {
             return;
         }
-        found
-            .lock()
-            .unwrap()
-            .push(holder_from_fd(info, entry, entry.sock.clone(), Some(meta)));
+        let mut holder = holder_from_fd(info, entry, entry.sock.clone(), Some(meta));
+        if entry.deleted
+            && entry.mnt_id.is_some_and(|id| safe_mounts.contains(&id))
+            && let Some(stat) = stat_link(Path::new(&format!("/proc/{}/fd/{}", info.pid, entry.fd)))
+        {
+            holder.size = Some(stat.len());
+            holder.reclaimable = Some(reclaimable_bytes(&stat));
+            holder.dev = Some(stat.dev());
+            holder.inode = Some(stat.ino());
+        }
+        found.lock().unwrap().push(holder);
     };
     scan(&scan_opts, &sink)?;
     let mut holders = found.into_inner().unwrap();
@@ -286,7 +402,9 @@ fn collect_paths(
             let link = PathBuf::from(format!("/proc/{pid}/{name}"));
             match fs::read_link(&link) {
                 Ok(path) => {
-                    let target_str = path.to_string_lossy().into_owned();
+                    let raw = path.to_string_lossy();
+                    let (path, deleted) = split_deleted(&raw);
+                    let target_str = path.to_string();
                     if path_matches(target, &target_str) {
                         holders.push(Holder {
                             pid,
@@ -296,8 +414,9 @@ fn collect_paths(
                             how,
                             fd: None,
                             target: target_str,
-                            deleted: false,
+                            deleted,
                             size: None,
+                            reclaimable: None,
                             lock: None,
                             sock: None,
                             inode: None,
@@ -328,6 +447,7 @@ fn collect_paths(
                     target: path,
                     deleted,
                     size: None,
+                    reclaimable: None,
                     lock: None,
                     sock: None,
                     inode: None,
@@ -391,6 +511,7 @@ fn holder_from_fd(
         target: entry.target.clone(),
         deleted: entry.deleted,
         size: entry.size,
+        reclaimable: entry.reclaimable,
         lock: None,
         sock,
         inode: entry.inode,
@@ -443,7 +564,6 @@ pub fn fd_matches(target: &Target, entry: &FdEntry) -> bool {
             }
             match (target.dev, target.inode, entry.dev, entry.inode) {
                 (Some(tdev), Some(tino), Some(edev), Some(eino)) => tdev == edev && tino == eino,
-                (Some(tino), _, _, Some(eino)) => tino == eino,
                 _ => target
                     .path
                     .as_ref()
@@ -465,34 +585,41 @@ fn path_matches(target: &Target, path: &str) -> bool {
     }
 }
 
+/// Split the ` (deleted)` marker the kernel appends to unlinked paths.
+fn split_deleted(path: &str) -> (&str, bool) {
+    match path.strip_suffix(" (deleted)") {
+        Some(p) => (p, true),
+        None => (path, false),
+    }
+}
+
 /// Parse `/proc/<pid>/maps`: unique paths, deleted files flagged.
 pub fn read_maps(pid: u32) -> Vec<(String, bool)> {
-    let Ok(content) = fs::read_to_string(format!("/proc/{pid}/maps")) else {
-        return Vec::new();
-    };
+    // Paths are raw bytes: one non-UTF-8 name must not hide the whole file.
+    match fs::read(format!("/proc/{pid}/maps")) {
+        Ok(bytes) => parse_maps(&String::from_utf8_lossy(&bytes)),
+        Err(_) => Vec::new(),
+    }
+}
+
+fn parse_maps(content: &str) -> Vec<(String, bool)> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for line in content.lines() {
-        // addr perms offset dev inode pathname
-        let Some((_, rest)) = line.split_once(char::is_whitespace) else {
-            continue;
-        };
-        let mut fields = rest.split_whitespace();
-        let _perms = fields.next();
-        let _offset = fields.next();
-        let _dev = fields.next();
-        let _inode = fields.next();
-        let Some(path) = fields.next() else {
-            continue;
-        };
-        if !path.starts_with('/') {
+        // addr perms offset dev inode pathname. The path is the rest of the
+        // line and may contain spaces; the kernel escapes only newlines.
+        let mut rest = line;
+        for _ in 0..5 {
+            rest = rest
+                .split_once(char::is_whitespace)
+                .map_or("", |(_, tail)| tail.trim_start());
+        }
+        if !rest.starts_with('/') || rest.starts_with("/memfd:") {
             continue; // [heap], [stack], [vdso], ...
         }
-        let (path, deleted) = match path.strip_suffix(" (deleted)") {
-            Some(p) => (p, true),
-            None => (path, false),
-        };
-        if seen.insert(path.to_string()) {
+        let path = rest.replace("\\012", "\n");
+        let (path, deleted) = split_deleted(&path);
+        if seen.insert((path.to_string(), deleted)) {
             out.push((path.to_string(), deleted));
         }
     }
@@ -577,6 +704,7 @@ fn attach_submounts(target: &Target, holders: &mut Vec<Holder>) {
             target: sub.mount_point.clone(),
             deleted: false,
             size: None,
+            reclaimable: None,
             lock: None,
             sock: None,
             inode: None,
@@ -734,8 +862,39 @@ mod tests {
             maps.iter().all(|(p, _)| !p.starts_with('[')),
             "pseudo regions are filtered"
         );
-        let unique: HashSet<_> = maps.iter().map(|(p, _)| p).collect();
+        let unique: HashSet<_> = maps.iter().collect();
         assert_eq!(unique.len(), maps.len(), "paths are deduplicated");
+    }
+
+    #[test]
+    fn maps_paths_keep_spaces_and_the_deleted_flag() {
+        let content = "\
+7f00-7f01 r--p 00000000 08:01 10                         /opt/my app/lib x.so
+7f01-7f02 r-xp 00001000 08:01 10                         /opt/my app/lib x.so
+7f02-7f03 r--p 00000000 08:01 11                         /usr/lib/old.so (deleted)
+7f03-7f04 rw-s 00000000 00:01 12                         /memfd:pulse (deleted)
+7f04-7f05 rw-p 00000000 00:00 0                          [heap]
+7f05-7f06 rw-p 00000000 00:00 0
+";
+        assert_eq!(
+            parse_maps(content),
+            [
+                ("/opt/my app/lib x.so".to_string(), false),
+                ("/usr/lib/old.so".to_string(), true),
+            ]
+        );
+    }
+
+    #[test]
+    fn proc_net_tables_are_filtered_by_port_and_state() {
+        let content = "\
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 777 1 0
+   1: 0100007F:1F90 0100007F:9999 01 00000000:00000000 00:00000000 00000000  1000        0 778 1 0
+   2: 00000000:0016 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 779 1 0
+";
+        assert_eq!(parse_proc_net(content, 8080, "0A"), [777]);
+        assert!(parse_proc_net("garbage\nmore garbage\n", 8080, "0A").is_empty());
     }
 
     #[test]
@@ -758,7 +917,7 @@ mod tests {
     #[test]
     fn report_totals() {
         let mut report = HolderReport::default();
-        let holder = |pid, deleted, size| Holder {
+        let holder = |pid, deleted, reclaimable| Holder {
             pid,
             start_time: None,
             comm: "x".to_string(),
@@ -767,7 +926,8 @@ mod tests {
             fd: Some(3),
             target: "/x".to_string(),
             deleted,
-            size,
+            size: Some(1 << 40),
+            reclaimable,
             lock: None,
             sock: None,
             inode: None,
@@ -782,6 +942,13 @@ mod tests {
         assert_eq!(report.process_count(), 2);
         assert_eq!(report.deleted_bytes(), 150);
         assert_eq!(report.deleted_count(), 2);
+        assert!(report.is_held());
+        // A second fd of a file already counted adds nothing.
+        for h in &mut report.holders {
+            h.dev = Some(1);
+            h.inode = Some(1);
+        }
+        assert_eq!((report.deleted_count(), report.deleted_bytes()), (1, 100));
         assert_eq!(report.holders[0].owner_key(), "pid 1");
         assert_eq!(report.holders[0].how_label(), "fd 3");
     }
@@ -801,6 +968,7 @@ mod tests {
             anon_subtype: None,
             deleted: false,
             size: Some(4),
+            reclaimable: None,
             pos: None,
             flags: None,
             inode: Some(meta.ino()),
@@ -813,6 +981,13 @@ mod tests {
         let mut other = entry.clone();
         other.inode = Some(meta.ino() + 1);
         assert!(!fd_matches(&target, &other));
+        // Without a device the path decides, never dev compared to inode.
+        let mut no_dev = entry.clone();
+        no_dev.dev = None;
+        assert!(fd_matches(&target, &no_dev));
+        no_dev.target = "/elsewhere".to_string();
+        no_dev.inode = target.dev;
+        assert!(!fd_matches(&target, &no_dev));
 
         let dir_target = Target::detect_path(&dir.path().to_string_lossy(), false).unwrap();
         if dir_target.kind == TargetKind::Dir {

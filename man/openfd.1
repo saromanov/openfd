@@ -34,7 +34,7 @@ Block until no entry matches the filters, then exit 0 (combine with \-\-path/\-\
 Poll interval in seconds for \-\-wait/\-\-watch/\-\-top
 .TP
 \fB\-i\fR, \fB\-\-inet\fR [\fI<[PROTO][:PORT][@ADDR]>\fR]
-Internet/socket filter, lsof\-style: `\-i` (any inet), `\-i tcp`, `\-i :443`, `\-i tcp:443`, `\-i @127.0.0.1:8080`, `\-i unix`
+Internet/socket filter, lsof\-style: `\-i` (any inet), `\-i tcp`, `\-i :443`, `\-i tcp:443`, `\-i @127.0.0.1:8080`, `\-i @[::1]:80`, `\-i unix`
 .TP
 \fB\-d\fR, \fB\-\-deleted\fR
 Only files that were deleted while still open (reclaimable disk space)

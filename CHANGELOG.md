@@ -4,6 +4,43 @@ All notable changes to this project are documented in this file. The format
 follows [Keep a Changelog](https://keepachangelog.com) and the project adheres
 to [Semantic Versioning](https://semver.org).
 
+## [Unreleased]
+
+### Fixed
+
+- `--wait -i` no longer reports a port as released while another user's
+  process holds it; `--wait` on files warns when some processes could not be
+  inspected.
+- `why :PORT` reports a busy port whose owner is not visible (exit `0`)
+  instead of printing nothing, and mentions listeners in other network
+  namespaces. A failed netlink dump is now an error, not "nothing holds it".
+- Reclaimable bytes (`--deleted`, `-s`, `why`) count allocated blocks once per
+  file: no more double counting of shared fds, sparse files or files that
+  still have a hard link.
+- `why` finds memory-mapped files whose path contains spaces and marks deleted
+  mappings, `cwd` and `exe`.
+- `why` no longer suggests restarting `user@UID.service` for desktop apps, nor
+  `kubectl delete pod <uid>`, which kubectl does not accept.
+- `why` on a mountpoint never `stat`s files on network or FUSE filesystems, as
+  documented. Other scans `stat` through `/proc/<pid>/fd`, which is correct
+  for processes in other mount namespaces.
+- Control characters in file, process and socket names are escaped in human
+  output.
+- `--watch` reports an fd number reused for another file and exits when its
+  reader goes away.
+- Table and JSON rows are flushed while the scan is running.
+
+### Changed
+
+- `-i` accepts IPv6 (`@::1`, `@[::1]:80`) and upper-case protocols.
+- `-s` with `-t`, `-j` or `--csv` is rejected: the output was a mix of both.
+- JSON of `why`: new `reclaimable`, `other_netns_pids` and
+  `incomplete.hidden_sockets` fields.
+- Core API: new `FdEntry::reclaimable`, `Holder::reclaimable`,
+  `HolderReport::{hidden, other_netns}` fields (breaking for code that builds
+  these structs), `ScanOptions::no_stat`, `scanner::{hidden_sockets,
+  denied_processes}`.
+
 ## [0.3.1] - 2026-11-25
 
 ### Changed
